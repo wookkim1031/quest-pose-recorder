@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quest head-path recorder</title>
+<style>
+  body { font: 18px/1.45 system-ui, sans-serif; margin: 0; padding: 24px; background: #111; color: #eee; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { margin: 6px 0 14px; color: #bbb; max-width: 46em; }
+  button { font: inherit; font-size: 22px; padding: 14px 26px; border-radius: 10px; border: 0; background: #2d7ff9; color: #fff; cursor: pointer; }
+  button:disabled { background: #444; color: #888; cursor: default; }
+  label { display: block; margin: 12px 0 4px; color: #bbb; }
+  input { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid #555; background: #222; color: #eee; width: 22em; }
+  #status { margin: 16px 0; padding: 12px 14px; background: #1c1c1c; border-radius: 8px; white-space: pre-line; }
+  table { border-collapse: collapse; margin-top: 8px; }
+  td { padding: 6px 12px 6px 0; border-bottom: 1px solid #2a2a2a; }
+  a { color: #7fb2ff; }
+  .warn { color: #ffb454; }
+</style>
+</head>
+<body>
+<h1>Quest head-path recorder</h1>
+<p>Records the headset's position and direction (every frame, about 72 per second), hand wrist positions if hands are tracked,
+and the Quest's room mesh. Everything stays on this headset: the file is saved to its Downloads folder and kept in the list below.</p>
+<p class="warn">You see the room through passthrough while recording. Walk stairs with care and hold the rail.</p>
+
+<label for="take">Take name</label>
+<input id="take" value="gallery_stair_up_01">
+<div style="margin-top:16px"><button id="go" disabled>Checking WebXR…</button></div>
+<div id="status">In the headset: press the button, wait for the green square, jump once with both feet, then walk.
+Pull the trigger or pinch once to stop (or press the Meta button). The file downloads when the session ends.
+Pushing a chair: tape one controller to the chair's backrest; its pose is logged every frame as the chair's pose ("right_ctrl" / "left_ctrl").</div>
+
+<h2 style="font-size:20px">Saved takes on this headset</h2>
+<table id="list"></table>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const DB = "quest_recorder", STORE = "takes";
+let xrSession = null, refSpace = null, gl = null, rec = null;
+
+function db() {
+  return new Promise((ok, bad) => {
+    const r = indexedDB.open(DB, 1);
+    r.onupgradeneeded = () => r.result.createObjectStore(STORE, { keyPath: "name" });
+    r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error);
+  });
+}
+async function saveTake(obj) {
+  const d = await db();
+  await new Promise((ok, bad) => { const t = d.transaction(STORE, "readwrite"); t.objectStore(STORE).put(obj); t.oncomplete = ok; t.onerror = () => bad(t.error); });
+}
+async function allTakes() {
+  const d = await db();
+  return new Promise((ok, bad) => { const r = d.transaction(STORE).objectStore(STORE).getAll(); r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error); });
+}
+async function deleteTake(name) {
+  const d = await db();
+  await new Promise(ok => { const t = d.transaction(STORE, "readwrite"); t.objectStore(STORE).delete(name); t.oncomplete = ok; });
+}
+function download(obj) {
+  const blob = new Blob([JSON.stringify(obj)], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = obj.name + ".json";
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+async function refreshList() {
+  const takes = (await allTakes()).sort((a, b) => b.wall_start_ms - a.wall_start_ms), tb = $("list");
+  tb.innerHTML = takes.length ? "" : "<tr><td>none yet</td></tr>";
+  for (const t of takes) {
+    const tr = document.createElement("tr");
+    const dur = t.frames.length ? (t.frames[t.frames.length - 1][0] / 1000).toFixed(1) : "0";
+    tr.innerHTML = `<td>${t.name}</td><td>${new Date(t.wall_start_ms).toLocaleString()}</td><td>${dur} s</td><td>${t.frames.length} frames</td><td>${t.meshes.length} meshes</td>`;
+    const dl = document.createElement("td"), b1 = document.createElement("button"), b2 = document.createElement("button");
+    b1.textContent = "Download"; b1.style.fontSize = "16px"; b1.style.padding = "6px 12px"; b1.onclick = () => download(t);
+    b2.textContent = "Delete"; b2.style.cssText = "font-size:16px;padding:6px 12px;margin-left:6px;background:#633"; b2.onclick = async () => { if (confirm("Delete " + t.name + "?")) { await deleteTake(t.name); refreshList(); } };
+    dl.append(b1, b2); tr.appendChild(dl); tb.appendChild(tr);
+  }
+}
+
+function poseRow(p) {
+  const q = p.transform.orientation, v = p.transform.position;
+  return [+v.x.toFixed(5), +v.y.toFixed(5), +v.z.toFixed(5), +q.x.toFixed(6), +q.y.toFixed(6), +q.z.toFixed(6), +q.w.toFixed(6)];
+}
+
+function collectMeshes(frame) {
+  const out = [];
+  if (frame.detectedMeshes) for (const m of frame.detectedMeshes) {
+    const p = frame.getPose(m.meshSpace, refSpace); if (!p) continue;
+    out.push({ label: m.semanticLabel || "", pose: poseRow(p), vertices: Array.from(m.vertices, x => +x.toFixed(4)), indices: Array.from(m.indices) });
+  }
+  if (frame.detectedPlanes) for (const pl of frame.detectedPlanes) {
+    const p = frame.getPose(pl.planeSpace, refSpace); if (!p) continue;
+    out.push({ label: "plane:" + (pl.semanticLabel || pl.orientation || ""), pose: poseRow(p), polygon: pl.polygon.map(v => [+v.x.toFixed(4), +v.y.toFixed(4), +v.z.toFixed(4)]) });
+  }
+  return out;
+}
+
+function onFrame(time, frame) {
+  const s = frame.session; s.requestAnimationFrame(onFrame);
+  const vp = frame.getViewerPose(refSpace);
+  const layer = s.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  gl.disable(gl.SCISSOR_TEST); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!vp) return;
+  if (rec.t0 === null) rec.t0 = time;
+  const t = time - rec.t0;
+  const row = [+t.toFixed(2), ...poseRow(vp), vp.emulatedPosition ? 1 : 0];
+  const hands = {};
+  for (const src of s.inputSources) {
+    if (src.hand) { const w = src.hand.get("wrist"); const p = w && frame.getJointPose(w, refSpace); if (p) hands[src.handedness] = poseRow(p); }
+    else if (src.gripSpace) { const p = frame.getPose(src.gripSpace, refSpace); if (p) hands[src.handedness + "_ctrl"] = poseRow(p); }
+  }
+  row.push(hands);
+  rec.frames.push(row);
+  if (t - rec.lastMesh > 2000) { const m = collectMeshes(frame); if (m.length) rec.meshes = m; rec.lastMesh = t; }
+  // status square in each eye: amber for the first 2 s (settle), then green while recording
+  const ok = t > 2000;
+  gl.enable(gl.SCISSOR_TEST); gl.clearColor(ok ? 0.1 : 1, ok ? 0.85 : 0.65, 0.2, 1);
+  for (const view of vp.views) {
+    const v = layer.getViewport(view), sz = Math.round(v.width * 0.03);
+    gl.scissor(v.x + Math.round(v.width * 0.62), v.y + Math.round(v.height * 0.62), sz, sz); gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+}
+
+async function finish() {
+  if (!rec) return;
+  const r = rec; rec = null;
+  r.wall_end_ms = Date.now();
+  if (!r.frames.length) { $("status").textContent = "No frames were recorded."; return; }
+  await saveTake(r); download(r); await refreshList();
+  const dur = (r.frames[r.frames.length - 1][0] / 1000).toFixed(1);
+  $("status").textContent = `Saved "${r.name}": ${dur} s, ${r.frames.length} frames, ${r.meshes.length} room meshes. It is in Downloads and in the list below.`;
+  const m = $("take").value.match(/^(.*?)(\d+)$/); if (m) $("take").value = m[1] + String(+m[2] + 1).padStart(m[2].length, "0");
+}
+
+async function start() {
+  const name = $("take").value.trim().replace(/[^\w.-]+/g, "_") || "take";
+  if ((await allTakes()).some(t => t.name === name) && !confirm(`"${name}" exists. Overwrite?`)) return;
+  const opt = ["hand-tracking", "mesh-detection", "plane-detection"];
+  try { xrSession = await navigator.xr.requestSession("immersive-ar", { requiredFeatures: ["local-floor"], optionalFeatures: opt }); }
+  catch (e) { $("status").textContent = "Could not start the AR session: " + e.message; return; }
+  const canvas = document.createElement("canvas");
+  gl = canvas.getContext("webgl2", { xrCompatible: true, alpha: true });
+  await xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl, { alpha: true }) });
+  refSpace = await xrSession.requestReferenceSpace("local-floor");
+  rec = { format: "quest_recorder/1", name, wall_start_ms: Date.now(), wall_end_ms: null, user_agent: navigator.userAgent,
+          enabled_features: xrSession.enabledFeatures ? Array.from(xrSession.enabledFeatures) : [],
+          frame_columns: ["t_ms", "x", "y", "z", "qx", "qy", "qz", "qw", "emulated", "hands"],
+          note: "WebXR local-floor frame: y up, metres, -z = initial forward; t_ms from the first tracked frame; hands: wrist or controller grip poses",
+          frames: [], meshes: [], t0: null, lastMesh: -1e9 };
+  refSpace.addEventListener("reset", () => rec && rec.frames.push(["reset", +(performance.now()).toFixed(1)]));
+  xrSession.addEventListener("select", () => { if (rec && rec.t0 !== null && performance.now() - rec.t0 > 3000) xrSession.end(); });
+  xrSession.addEventListener("end", () => { xrSession = null; finish(); });
+  $("status").textContent = "Recording…";
+  xrSession.requestAnimationFrame(onFrame);
+}
+
+(async () => {
+  refreshList();
+  const b = $("go");
+  if (!navigator.xr) { b.textContent = "WebXR not available here"; $("status").textContent = "Open this page in the Quest 3 browser."; return; }
+  const ok = await navigator.xr.isSessionSupported("immersive-ar").catch(() => false);
+  if (!ok) { b.textContent = "AR not supported in this browser"; $("status").textContent = "Open this page in the Quest 3 browser (HTTPS needed)."; return; }
+  b.textContent = "Start recording"; b.disabled = false; b.onclick = start;
+})();
+</script>
+</body>
+</html>
